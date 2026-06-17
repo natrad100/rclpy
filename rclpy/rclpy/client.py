@@ -25,6 +25,7 @@ from typing import TypeVar
 from rclpy.callback_groups import CallbackGroup
 from rclpy.clock import Clock
 from rclpy.context import Context
+from rclpy.guard_condition import GuardCondition
 from rclpy.impl.implementation_singleton import rclpy_implementation as _rclpy
 from rclpy.qos import QoSProfile
 from rclpy.service_introspection import ServiceIntrospectionState
@@ -169,6 +170,7 @@ class Client(BaseClient[SrvRequestT, SrvResponseT]):
         self.callback_group = callback_group
         # True when the callback is ready to fire but has not been "taken" by an executor
         self._executor_event = False
+        self._guards: list[GuardCondition] = []
 
         self._lock = threading.Lock()
 
@@ -275,14 +277,32 @@ class Client(BaseClient[SrvRequestT, SrvResponseT]):
         :param timeout_sec: Seconds to wait. If ``None``, then wait forever.
         :return: ``True`` if server became ready while waiting or ``False`` on a timeout.
         """
-        # TODO(sloretz) Return as soon as the service is available
-        # This is a temporary implementation. The sleep time is arbitrary.
-        # https://github.com/ros2/rclpy/issues/58
-        sleep_time = 0.25
-        if timeout_sec is None:
-            timeout_sec = float('inf')
-        while self.context.ok() and not self.service_is_ready() and timeout_sec > 0.0:
-            time.sleep(sleep_time)
-            timeout_sec -= sleep_time
+        service_ready = threading.Event()
 
-        return self.service_is_ready()
+        def on_service_available() -> None:
+            service_ready.set()
+
+        self.on_service_ready(on_service_available)
+
+        if timeout_sec is None:
+            timeout_sec = float("inf")
+
+        return service_ready.wait(timeout=timeout_sec if timeout_sec != float("inf") else None)
+
+    def on_service_ready(self, callback: Callable[[], None]) -> None:
+        """
+        Register a callback to be called when the service becomes ready.
+
+        :param callback: The callback to be called when the service becomes ready.
+        """
+
+        def trigger_on_service_available() -> None:
+            if self.service_is_ready():
+                callback()
+
+        guard = GuardCondition(
+            trigger_on_service_available, self.callback_group, context=self.context
+        )
+
+        self.callback_group.add_entity(guard)
+        self._guards.append(guard)
